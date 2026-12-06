@@ -1,0 +1,14 @@
+
+fastapi
+uvicorn[standard]
+crewai[google-genai]>=1.8.0
+crewai-tools
+google-genai
+litellm
+ddgs
+pandas
+pypdf
+python-docx
+requests
+beautifulsoup4
+python-dotenv

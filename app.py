@@ -283,36 +283,147 @@ class CompetitorFileWriter(BaseTool):
         except OSError as exc:
             return f"File-writing error: {exc}"
 
-
 @app.post("/agent2", response_model=AgentResponse)
 async def agent2_competitor_analysis(request: AgentRequest):
 
     try:
-        data = json.loads(request.input)
+        # ------------------------------------------
+        # STAGE 1: ACCEPT JSON OR NORMAL TEXT INPUT
+        # ------------------------------------------
 
-        competitors = data.get("competitors")
+        competitors = None
+
+        try:
+            data = json.loads(request.input)
+
+            if isinstance(data, dict) and "competitors" in data:
+                competitors = data["competitors"]
+
+        except json.JSONDecodeError:
+            pass
+
+        # If structured competitor data was not supplied,
+        # extract competitors from the normal-language request.
+        if competitors is None:
+
+            llm = LLM(
+                model="gemini/gemini-3.1-flash-lite",
+                api_key=GEMINI_API_KEY,
+                temperature=0.2
+            )
+
+            parser_agent = Agent(
+                role="Competitor Input Analyst",
+                goal=(
+                    "Identify exactly three competitors and their "
+                    "official website URLs from a natural-language request."
+                ),
+                backstory=(
+                    "You accurately identify competitor names and "
+                    "official website URLs. Return only valid JSON."
+                ),
+                llm=llm,
+                verbose=False,
+                allow_delegation=False
+            )
+
+            parser_task = Task(
+                description=f"""
+                Read this user request:
+
+                {request.input}
+
+                Identify exactly three competitors requested by the user.
+
+                Determine their official website URLs.
+
+                Return ONLY valid JSON in this exact format:
+
+                {{
+                    "competitors": [
+                        {{"name": "Name 1", "url": "https://example1.com"}},
+                        {{"name": "Name 2", "url": "https://example2.com"}},
+                        {{"name": "Name 3", "url": "https://example3.com"}}
+                    ]
+                }}
+
+                Do not include Markdown code fences or explanations.
+                Do not invent competitor names or website URLs.
+                """,
+                expected_output=(
+                    "Valid JSON containing exactly three competitors "
+                    "with their official website URLs."
+                ),
+                agent=parser_agent
+            )
+
+            parser_crew = Crew(
+                agents=[parser_agent],
+                tasks=[parser_task],
+                verbose=False
+            )
+
+            parsed_result = await parser_crew.kickoff_async()
+            parsed_text = str(parsed_result).strip()
+
+            # Remove Markdown code fences if returned by the model.
+            if parsed_text.startswith("```"):
+                parsed_text = parsed_text.split("\n", 1)[-1]
+                parsed_text = parsed_text.rsplit("```", 1)[0].strip()
+
+            parsed_data = json.loads(parsed_text)
+
+            if not isinstance(parsed_data, dict):
+                raise ValueError(
+                    "Unable to identify the competitors. "
+                    "Please mention exactly three competitors."
+                )
+
+            competitors = parsed_data.get("competitors")
+
+        # ------------------------------------------
+        # STAGE 2: VALIDATE COMPETITOR INFORMATION
+        # ------------------------------------------
 
         if not isinstance(competitors, list) or len(competitors) != 3:
             raise ValueError(
-                "Provide exactly three competitors."
+                "Please provide exactly three competitors."
             )
 
         for competitor in competitors:
-            if not isinstance(competitor, dict):
-                raise ValueError("Each competitor must be an object.")
 
-            name = competitor.get("name", "").strip()
-            url = competitor.get("url", "").strip()
+            if not isinstance(competitor, dict):
+                raise ValueError(
+                    "Each competitor must be an object."
+                )
+
+            name = competitor.get("name", "")
+            url = competitor.get("url", "")
+
+            if not isinstance(name, str) or not isinstance(url, str):
+                raise ValueError(
+                    "Every competitor must have a valid name and URL."
+                )
+
+            name = name.strip()
+            url = url.strip()
 
             if not name or not url.startswith(("https://", "http://")):
                 raise ValueError(
                     "Every competitor must have a name and valid URL."
                 )
 
+            competitor["name"] = name
+            competitor["url"] = url
+
         competitors_text = "\n".join(
             f"- {c['name']}: {c['url']}"
             for c in competitors
         )
+
+        # ------------------------------------------
+        # STAGE 3: CONFIGURE MODEL
+        # ------------------------------------------
 
         llm = LLM(
             model="gemini/gemini-3.1-flash-lite",
@@ -326,9 +437,14 @@ async def agent2_competitor_analysis(request: AgentRequest):
 
             site_scraper = ScrapeWebsiteTool()
             news_search_tool = DuckDuckGoSearchTool()
+
             file_writer = CompetitorFileWriter(
                 output_path=report_path
             )
+
+            # ------------------------------------------
+            # STAGE 4: CREATE FOUR AGENTS
+            # ------------------------------------------
 
             site_scraper_agent = Agent(
                 role="Site Scraper",
@@ -397,6 +513,10 @@ async def agent2_competitor_analysis(request: AgentRequest):
                 allow_delegation=False,
                 max_iter=5
             )
+
+            # ------------------------------------------
+            # STAGE 5: DEFINE FOUR TASKS
+            # ------------------------------------------
 
             scraping_task = Task(
                 description=f"""
@@ -486,6 +606,10 @@ async def agent2_competitor_analysis(request: AgentRequest):
                 ]
             )
 
+            # ------------------------------------------
+            # STAGE 6: CREATE AND EXECUTE CREW
+            # ------------------------------------------
+
             crew = Crew(
                 agents=[
                     site_scraper_agent,
@@ -522,19 +646,23 @@ async def agent2_competitor_analysis(request: AgentRequest):
         raise HTTPException(
             status_code=400,
             detail=(
-                'Agent 2 expects JSON text inside input. '
-                'Provide a "competitors" list.'
+                "Unable to identify exactly three competitors "
+                "with valid website URLs. Please provide clearer input."
             )
         )
 
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
 
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail=f"Agent 2 failed: {str(exc)}"
         )
+
 
 # ==========================================
 # PROJECT 3: MEETING NOTES GENERATION
